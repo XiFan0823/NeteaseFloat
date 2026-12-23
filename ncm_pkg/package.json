@@ -1,0 +1,17 @@
+{
+  "name": "netease-local-control",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local Windows NetEase Cloud Music control and AI integration",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node server.js --launch",
+    "serve": "node server.js",
+    "mcp": "node mcp-server.mjs"
+  },
+  "dependencies": {
+    "loopback-capture": "4.0.0"
+  }
+}

@@ -1,0 +1,13 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>网易云音频条</title>
+<style>
+html,body{margin:0;width:100%;height:100%;background:#050506;overflow:hidden}
+body{display:flex;align-items:center;justify-content:center}
+#bars{height:24px;display:flex;gap:2px;align-items:center;justify-content:center}
+.bar{display:block;width:2px;height:2px;background:linear-gradient(#ffbd48,#e16b13);box-shadow:0 0 3px #f57a1788;transition:height 55ms linear}
+</style><div id="bars"></div>
+<script>
+const root=document.getElementById('bars');
+const bars=Array.from({length:12},()=>{const e=document.createElement('span');e.className='bar';root.append(e);return e});
+async function tick(){try{const r=await fetch('/api/audio',{cache:'no-store'});const s=await r.json();bars.forEach((bar,i)=>bar.style.height=(2+Math.round(20*Math.pow(Math.max(0,Math.min(1,s.levels?.[i]||0)),0.7)))+'px');root.title=s.available?'仅采集网易云音乐':'音频采集不可用：'+(s.error||'未知原因')}catch{bars.forEach(x=>x.style.height='2px')}setTimeout(tick,60)}
+tick();
+</script></html>

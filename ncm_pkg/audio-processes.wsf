@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<job id="CloudMusicInventory">
+<script language="JScript"><![CDATA[
+// Query the helper's session and the named music client only. The helper is
+// launched with a fixed path and the bridge's own PID; no user input is read.
+var bridge = Number(WScript.Arguments.Item(0));
+if (!(bridge > 0) || Math.floor(bridge) !== bridge) WScript.Quit(1);
+var wmi = GetObject("winmgmts:root\\cimv2");
+var found = wmi.ExecQuery(
+    "SELECT Name,ProcessId,ParentProcessId,CreationDate,SessionId FROM Win32_Process " +
+    "WHERE Name='cloudmusic.exe' OR ProcessId=" + bridge);
+var clock = new ActiveXObject("WbemScripting.SWbemDateTime");
+var session = null, players = [];
+for (var e = new Enumerator(found); !e.atEnd(); e.moveNext()) {
+    var p = e.item(), pid = Number(p.ProcessId);
+    if (pid === bridge) session = Number(p.SessionId);
+    if (String(p.Name).toLowerCase() !== "cloudmusic.exe") continue;
+    clock.Value = p.CreationDate;
+    players.push({pid: pid, parent: Number(p.ParentProcessId),
+                  session: Number(p.SessionId), start: String(clock.GetFileTime(false))});
+}
+if (session === null) WScript.Quit(1);
+var rows = [];
+for (var i = 0; i < players.length; i++) {
+    var player = players[i];
+    if (player.session !== session || !/^\d+$/.test(player.start)) continue;
+    rows.push('{"ProcessId":' + player.pid + ',"ParentProcessId":' + player.parent +
+              ',"Started":"' + player.start + '"}');
+}
+WScript.StdOut.WriteLine("[" + rows.join(",") + "]");
+]]></script>
+</job>
