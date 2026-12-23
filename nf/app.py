@@ -457,7 +457,7 @@ class Application(QObject):
         if not (self._client_request_manual or self._activate_client_on_finish):
             return
         messages = {
-            ncm_boot.OpenResult.NOT_FOUND: "请在「设置 → 数据源」里指定网易云安装目录。",
+            ncm_boot.OpenResult.NOT_FOUND: "请在「设置 → 音乐源与缓存」里指定网易云安装目录。",
             ncm_boot.OpenResult.NOT_READY: "网易云暂未显示窗口。请检查系统托盘后重试。",
             ncm_boot.OpenResult.STALLED: "网易云进程没有创建播放器窗口，无法自动关闭。请重启电脑后再试。",
             ncm_boot.OpenResult.UNAVAILABLE: "无法从当前桌面启动网易云。请打开系统桌面后重试。",
@@ -816,8 +816,6 @@ def main(argv: list[str] | None = None, *, instance_acquired: bool = False) -> i
     parser.add_argument("--probe-playstate", nargs="?", type=float, const=20.0,
                         default=None, metavar="SECONDS",
                         help="播放状态识别自测：采样若干秒，期间暂停网易云即可验证")
-    parser.add_argument("--probe-memory", action="store_true",
-                        help="只读定位网易云的播放位置字段并连续读取（验证内存方式）")
     args = parser.parse_args(argv)
 
     setup_logging(args.verbose or args.diagnose)
@@ -857,7 +855,7 @@ def main(argv: list[str] | None = None, *, instance_acquired: bool = False) -> i
     # 单实例检查已经在本函数开头做过（那里更早，能避免日志里出现误导性的
     # "启动"记录），这里不再重复。
 
-    start_minimized = args.minimized or bool(CONFIG.get("behavior.start_minimized", True))
+    start_minimized = args.minimized or bool(CONFIG.get("behavior.start_minimized", False))
     controller = Application(app, start_minimized=start_minimized)
     app.aboutToQuit.connect(controller._shutdown)
     log.info("进入事件循环")

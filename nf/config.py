@@ -254,7 +254,7 @@ DEFAULTS: dict[str, Any] = {
     # ---- 行为 ----
     "behavior": {
         "autostart": False,
-        "start_minimized": True,
+        "start_minimized": False,
         # ---- 网易云调试通道（CDP）----
         #
         # 用户要求："将之前版本的控制和识别方式换成这个"。
