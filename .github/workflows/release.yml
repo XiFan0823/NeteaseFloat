@@ -1,0 +1,76 @@
+name: Publish Windows x64
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha256:
+        description: "已在本地验证的 Windows x64 ZIP 的 SHA-256"
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: publish-windows-x64
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Build and compare the archive with the locally tested copy
+        shell: pwsh
+        env:
+          EXPECTED: ${{ inputs.sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -I -B -X utf8 tools/build_release.py
+          if ($LASTEXITCODE) { throw 'Build failed' }
+          $archive = Get-Item 'dist/NeteaseFloat-*-windows-x64.zip'
+          if ($archive.Count -ne 1) { throw 'Expected one ZIP' }
+          $digest = (Get-FileHash $archive.FullName -Algorithm SHA256).Hash
+          if ($digest -ne $env:EXPECTED.Trim()) { throw "Archive mismatch: $digest" }
+          if ($archive.Name -notmatch '^NeteaseFloat-([0-9]+(?:\.[0-9]+){2,3})-windows-x64\.zip$') {
+            throw 'Unexpected ZIP name'
+          }
+          $version = $Matches[1]
+          $repo = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+          $docs = "$repo/blob/v$version"
+          $glass = "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/v$version/docs/media/glass.png"
+          $notes = @"
+          ## Windows x64
+
+          下载 **$($archive.Name)**，完整解压到可写目录，双击 **Start.cmd**。首次启动会联网下载并校验运行组件。请先安装并登录网易云音乐 Windows 桌面客户端。
+
+          ![液态玻璃灵动岛]($glass)
+
+          ### 播放与歌词
+
+          - 在「灵动岛 → 液态玻璃」调整折射、高光和模糊度。右键展开播放面板，切歌、暂停或调整进度。
+          - 在「独立歌词窗 → 换句动画」选择「整组淡入淡出」或「逐行上推」。两种方式都能设置 80–1500 毫秒的换句时长。
+          - 在设置中按 Ctrl + F 查找选项。默认使用系统媒体键，单独的方向键只在鼠标悬停时响应。
+
+          [效果展示](https://xifan0823.github.io/NeteaseFloat/) · [安装、快捷键与故障排查]($docs/docs/GUIDE.md) · [版本记录]($docs/CHANGELOG.md)
+
+          同名的 .zip.sha256 文件用于核对下载。项目代码采用 GPL-3.0，第三方组件保留各自许可。
+          "@
+          Set-Content -LiteralPath release-notes.md -Value $notes -Encoding utf8
+          "RELEASE_VERSION=$version" >> $env:GITHUB_ENV
+      - name: Create release with ZIP and checksum
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = $env:RELEASE_VERSION
+          $archive = "dist/NeteaseFloat-$v-windows-x64.zip"
+          gh release create "v$v" $archive "$archive.sha256" --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "NeteaseFloat $v · 液态玻璃与独立歌词" --notes-file release-notes.md
