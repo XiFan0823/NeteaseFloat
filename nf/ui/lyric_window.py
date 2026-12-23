@@ -17,7 +17,7 @@
 --------
 * **无背景**：`WA_TranslucentBackground` + 每帧只画文字，
   窗口的其余像素完全不绘制（保持全透明）。
-* 原版整组上移并交叉淡化。连续上推把预告行移到主行，双语时分行滚动。
+* 整组淡入淡出时两行一起上移。逐行上推时把预告行移到主行，双语时分行滚动。
   换句时窗口保持静止，按字形在固定窗口内剩余的空间限制位移。
 * **文字渐变**：`QPainterPath.addText` 取字形轮廓，再用
   `QLinearGradient` 填充 —— `drawText` 只能用纯色画刷，
@@ -681,6 +681,8 @@ class LyricWindow(QWidget):
         path = QPainterPath()
         # 用字体的 ascent 作为基线，保证同字号下基线一致
         path.addText(QPointF(x, y_top + fm.ascent()), f, shown)
+        # 粗体中文字形可包含相交轮廓。按环绕数填充，避免横竖笔画交点被挖空。
+        path.setFillRule(Qt.WindingFill)
 
         ink = path.boundingRect()
         # Use this line's actual ink bounds for both brushes, including the
@@ -912,7 +914,7 @@ class LyricWindow(QWidget):
         return separable(old) and (last_line or separable(new))
 
     def _paint_scroll(self, p, old_strip, strip):
-        """A · 连续上推。复用整张字形缓存，只对当前行做裁切和变换。"""
+        """逐行上推。复用整张字形缓存，只对当前行做裁切和变换。"""
         v = self._anim_from / self._anim_to  # tick 已经缓动过
         old, shared = self._old_contrast_sample_lines
         current = self._contrast_sample_lines

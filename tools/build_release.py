@@ -28,6 +28,7 @@ nf/assets/netease_brand_reference.png nf/assets/netease_brand.png
 release_assets/NeteaseFloat.ico
 ncm_pkg/SOURCES.md ncm_pkg/audio.js ncm_pkg/audio-levels.js
 ncm_pkg/audio-processes.wsf ncm_pkg/server.js ncm_pkg/index.html
+ncm_pkg/API.md ncm_pkg/mcp-server.mjs
 ncm_pkg/audio-bar.html ncm_pkg/config.json ncm_pkg/package.json ncm_pkg/package-lock.json
 README.md THIRD_PARTY.md CHANGELOG.md docs/GUIDE.md tools/build_release.py
 docs/media/glass.png docs/media/island.png docs/media/lyrics.webp

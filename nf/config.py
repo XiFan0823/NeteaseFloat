@@ -332,9 +332,9 @@ DEFAULTS: dict[str, Any] = {
         "own_hotkey_play": "Up",
         "own_hotkey_prev": "Left",
         "own_hotkey_next": "Right",
-        "hotkey_play": "Ctrl+/",
-        "hotkey_next": "Alt+/",
-        "hotkey_prev": "",
+        "hotkey_play": "Ctrl+Alt+P",
+        "hotkey_next": "Ctrl+Alt+Right",
+        "hotkey_prev": "Ctrl+Alt+Left",
         # 监听用户自己按这些快捷键，好让歌词跟着同步
         "listen_hotkeys": True,
         # 程序自己按下的"暂停/播放"快捷键（全局，任意界面可用；留空则关闭）

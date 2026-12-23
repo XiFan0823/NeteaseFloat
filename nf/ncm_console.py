@@ -88,6 +88,10 @@ def _node_exe() -> str:
         runtime = Path(bundle) / "node-runtime" / "node.exe"
         if runtime.is_file():
             return str(runtime)
+    # Login startup launches pythonw directly, without Start.cmd's local PATH.
+    runtime = Path(__file__).resolve().parents[1] / ".runtime" / "tools" / "node.exe"
+    if runtime.is_file():
+        return str(runtime)
     for name in ("node.exe", "node"):
         p = shutil.which(name)
         if p:

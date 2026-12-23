@@ -579,7 +579,8 @@ class Application(QObject):
                 _sp._restat.callback = self._on_style_switch_live
             except Exception as exc:
                 log.debug("注入形态开关回调失败: %r", exc)
-        self.settings_dialog.reload()
+        if not self.settings_dialog.isVisible():
+            self.settings_dialog.reload()
         self.settings_dialog.show()
         self.settings_dialog.raise_()
         self.settings_dialog.activateWindow()

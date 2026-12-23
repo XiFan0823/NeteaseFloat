@@ -352,6 +352,9 @@ class Overlay(QWidget):
         self._bar_fall_at = None
         self._blank_clock_at = 0.0
         self._blank_clock_want = False
+        self._blank_clock_span = 0.0
+        self._blank_clock_level = 0.0
+        self._blank_clock_anim = False
         self._blank_morph = 0.0
         self._blank_morph_anim = False
         self._blank_morph_from = 0.0
@@ -1288,12 +1291,13 @@ class Overlay(QWidget):
         # 状态一变由 update() 直接重绘，不依赖这个定时器的频率。
         #
         blank = self._morph_to_blank()
+        clock_was_active = self._blank_clock_anim
         morph_changed = self._update_blank_morph(blank, now)
         # 封面翻转也算"忙"：它必须保持高帧率，否则翻牌会一顿一顿
         flipping = bool(self._flip_active)
         # The lyric window and button fades have their own clocks. Do not
         # keep the compact timer running at full rate for a paused marquee.
-        active = (self._blank_morph_anim or feedback_changed
+        active = (self._blank_morph_anim or self._blank_clock_anim or feedback_changed
                   or bool(getattr(self, "_show_fade_at", 0.))
                   or (not blank and (flipping or spectrum_changed)))
         self._sync_island_timer(playing=bool(self._snap.is_playing) and not blank,
@@ -1314,6 +1318,14 @@ class Overlay(QWidget):
             if lyric is not None and lyric.isVisible():
                 lyric.update()
             self._island_last_spectrum = now
+            self._blank_painted = False
+            self._island_last_paint = now
+            self.update()
+            return
+
+        # A custom clock fade can outlast the resize in either direction.
+        # Redraw its final frame too, without relaying out the island or lyrics.
+        if self._blank_clock_anim or clock_was_active:
             self._blank_painted = False
             self._island_last_paint = now
             self.update()
@@ -2897,14 +2909,13 @@ class Overlay(QWidget):
             blank = self._morph_to_blank()
         if now is None:
             now = motion.now()
+        self._sync_blank_clock(blank, now)
         want = float(blank)
         if want != self._blank_morph_want:
             self._blank_morph_want = want
             self._blank_morph_at = now
             self._blank_morph_from = self._blank_morph
             self._blank_morph_anim = True
-            self._blank_clock_want = bool(blank and CONFIG.get("window.blank_clock", False))
-            self._blank_clock_at = now
             try:
                 ms = int(CONFIG.get("window.blank_width_anim_ms", 260))
             except (TypeError, ValueError):
@@ -3087,10 +3098,10 @@ class Overlay(QWidget):
         self._sync_blank_width()
         # Wake from a stable or hidden state. Once visible, the island timer
         # owns the full transition, including the last paint and hide.
-        if not self._blank_morph_anim or not self.isVisible():
+        if not (self._blank_morph_anim or self._blank_clock_anim) or not self.isVisible():
             changed = self._update_blank_morph()
             self._sync_pause_visibility()
-            if self._blank_morph_anim:
+            if self._blank_morph_anim or self._blank_clock_anim:
                 self._sync_island_timer(playing=False, busy=True)
             elif changed:
                 lyric = self._lyric_win
@@ -4233,9 +4244,11 @@ class Overlay(QWidget):
         return time.strftime("%H:%M")
 
     def _blank_clock_fade(self) -> float:
-        """Use the same pose as the silhouette, even on an interrupted pause."""
+        """Zero duration follows the silhouette exactly, including reversals."""
         if not CONFIG.get("window.blank_clock", False):
             return 0.
+        if self._blank_clock_span:
+            return self._blank_clock_level
         return max(0., min(1., self._blank_morph))
 
     def _blank_clock_scale_now(self) -> float:
@@ -4249,43 +4262,32 @@ class Overlay(QWidget):
         """
         return 1.0
 
-    def _sync_blank_clock(self) -> None:
-        """时间渐显/渐隐的时间轴启停。
-
-        **判据是"现在该不该显示时间"**，而不是单看配置开关 ——
-        时钟只在纯色态出现，所以"进了纯色态 且 开关打开"才算 want=True。
-        这样退出纯色态时会自动开始淡出。
-
-        时钟必须**从形变启动的那一刻**就开始淡入，与胶囊收缩交叠。
-        用户反馈："暂停动画做完后到显示时间中间会有一段时间纯黑，不要这段"，
-        并明确要求"从暂停到正常的流程保持不变"（只动这一段）。
-
-        判据踩过三次坑，最终做法记在这里（**别再改回按帧重算**）：
-
-        ① 用 `_should_blank()`：形变刚开始时 morph 还没到 1，它返回 False，
-           时钟要等形变完全结束才开始计时 -> 空出约 160ms 纯黑。
-        ② 用 `_morph_to_blank()`：它就是 `_should_blank()`，同样不行。
-        ③ 用"形变中 且 方向朝纯色"：正向好了，但**反向**出问题 ——
-           恢复播放时方向翻成 0，于是时钟在形变**中途**就淡出，
-           而内容这时候还没显现，实测又空出两帧纯黑：
-               +62ms   morph 0.978  clockW=False  clockF 0.17  亮 652
-               +78ms   morph 0.892  clockW=False  clockF 0.08  亮 0   <- 黑
-               +109ms  morph 0.705  clockW=False  clockF 0.05  亮 0   <- 黑
-
-        **最终做法：形变进行中冻结时钟状态**（保持形变开始时的值），
-        只在形变的两端（稳定态）才重算。这样：
-          · 内容淡出时时钟已经清楚地淡入（正向不空）
-          · 内容淡入前时钟一直亮着（反向不空）
-        时钟本来就该与形变"同进同出"，中途翻转方向是错的。
-        """
-        if bool(getattr(self, "_blank_morph_anim", False)):
-            return                      # 形变中：保持开始时的状态不动
-        want = bool(CONFIG.get("window.blank_clock", False)) and \
-            self._should_blank()
-        if want == self._blank_clock_want:
+    def _sync_blank_clock(self, blank: bool, now: float) -> None:
+        """Start both timelines together, reversing from the last painted opacity."""
+        enabled = bool(CONFIG.get("window.blank_clock", False))
+        want = bool(blank and enabled)
+        if want != self._blank_clock_want:
+            try:
+                ms = int(CONFIG.get("window.blank_clock_fade_ms", 0))
+            except (TypeError, ValueError, OverflowError):
+                ms = 0
+            self._blank_clock_from = self._blank_clock_fade()
+            self._blank_clock_at = now
+            self._blank_clock_want = want
+            self._blank_clock_span = (min(2000, ms) * motion.scale() / 1000.
+                                      if enabled and ms > 0 and self._blank_width_px() else 0.)
+            self._blank_clock_anim = self._blank_clock_span > 0.
+        if not self._blank_clock_anim:
             return
-        self._blank_clock_want = want
-        self._blank_clock_at = time.monotonic()
+        elapsed = now - self._blank_clock_at
+        target = float(want)
+        if (elapsed >= self._blank_clock_span or motion.animations_off()
+                or self._blank_clock_from == target or not self._blank_width_px()):
+            self._blank_clock_level = target
+            self._blank_clock_anim = False
+        else:
+            amount = motion.flow(elapsed / self._blank_clock_span)
+            self._blank_clock_level = self._blank_clock_from + (target - self._blank_clock_from) * amount
 
     def _paint_blank_clock(self, p: QPainter, cap_x: int, cap_w: int,
                            h: int) -> None:
@@ -4364,6 +4366,7 @@ class Overlay(QWidget):
             key = (font.key(), text)
             if key != getattr(self, '_glass_clock_key', None):
                 glyphs = QPainterPath()
+                glyphs.setFillRule(Qt.WindingFill)
                 glyphs.addText(QPointF(), font, text)
                 self._glass_clock_key = key
                 self._glass_clock_path = glyphs
@@ -5830,6 +5833,8 @@ class Overlay(QWidget):
         self._blank_morph_anim = False
         self._blank_clock_want = bool(blank and CONFIG.get("window.blank_clock", False))
         self._blank_clock_at = 0.0
+        self._blank_clock_span = 0.0
+        self._blank_clock_anim = False
         self._clock_ramp_at = 0.0
         target = self._collapse_target
         previous = getattr(self, "_collapse_host_target", None)

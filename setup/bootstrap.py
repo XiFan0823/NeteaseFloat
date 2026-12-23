@@ -1,6 +1,7 @@
 """Install the pinned Windows runtime beside the app, without importing user data."""
 import base64
 import hashlib
+from http.client import HTTPException
 import json
 from importlib import metadata
 import os
@@ -10,6 +11,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from urllib.parse import urlsplit
 import urllib.request
 import zipfile
 
@@ -48,28 +50,39 @@ def fingerprint(p, kind='sha256'):
 def fetch(url, place, digest, size=None, kind='sha256'):
     check(url.startswith(('https://files.pythonhosted.org/', 'https://nodejs.org/dist/',
                           'https://registry.npmjs.org/')), '非指定来源')
-    def verified():
-        return (place.is_file() and (size is None or place.stat().st_size == size)
-                and fingerprint(place, kind) == digest)
-    if verified():
+    def verified(path):
+        return (path.is_file() and (size is None or path.stat().st_size == size)
+                and fingerprint(path, kind) == digest)
+
+    if verified(place):
+        print('  复用已校验的文件', place.name, flush=True)
         return place
-    print('  下载并校验', place.name, flush=True)
+    host = urlsplit(url).hostname
+    partial = place.with_name(place.name + '.part')
     place.parent.mkdir(exist_ok=True, parents=True)
-    for attempt in range(3):
+    for attempt in range(1, 4):
+        print(f'  下载并校验 {place.name}（{host}，尝试 {attempt}/3）', flush=True)
         try:
-            with urllib.request.urlopen(url, timeout=90) as inp, place.open('wb') as out:
+            with urllib.request.urlopen(url, timeout=90) as inp, partial.open('wb') as out:
                 check(inp.url.startswith('https://'), '拒绝不安全的重定向')
                 for block in iter(lambda: inp.read(256 * 1024), b''):
                     out.write(block)
-                    check(out.tell() <= (size or 150_000_000), '文件大小不符')
-            break
-        except (OSError, TimeoutError) as err:
-            if attempt == 2:
-                raise
-            print('  网络或文件写入失败，重试', err, flush=True)
-            time.sleep(2 + attempt)
-    check(verified(), '下载内容与锁定的校验值不符，已停止安装 ' + place.name)
-    return place
+                    if out.tell() > (size or 150_000_000):
+                        raise OSError('文件过大')
+            if not verified(partial):
+                raise OSError('内容不完整或校验失败')
+            partial.replace(place)
+            return place
+        except (OSError, HTTPException) as err:
+            if attempt == 3:
+                raise RuntimeError(
+                    f'{place.name} 下载或校验失败。请检查到 {host} 的网络连接、磁盘空间和写入权限，'
+                    '然后重新运行 Start.cmd。已校验的其他组件会保留。'
+                ) from err
+            print('  下载或写入未完成，即将重试。', flush=True)
+            time.sleep(2 * attempt)
+        finally:
+            partial.unlink(missing_ok=True)
 
 
 def publish(p, data):
@@ -102,8 +115,11 @@ def install():
             publish(CAPTURE, raw)
         else:
             wheels.append(wheel)
+    # Some Qt wheel entries exceed MAX_PATH even under short user folders.
+    prefix = str(RT / 'tools')
+    prefix = '\\\\?\\UNC\\' + prefix[2:] if prefix.startswith('\\\\') else '\\\\?\\' + prefix
     subprocess.run(PY + ['-m', 'pip', '--isolated', '--disable-pip-version-check',
-                         'install', '--prefix', '\\\\?\\' + str(RT / 'tools'), '--no-index', '--no-deps', '--no-cache-dir',
+                         'install', '--prefix', prefix, '--no-index', '--no-deps', '--no-cache-dir',
                          '--no-compile', '--quiet', '--force-reinstall', *wheels], check=True)
     print('[3/4] 准备本地音乐控制与音频采集', flush=True)
     if not NODE.is_file() or fingerprint(NODE) != NODE_SHA:
@@ -122,8 +138,7 @@ def install():
                 check(obj.isfile() and obj.size <= 20_000_000, rel + ' 类型或长度异常')
                 with tgz.extractfile(obj) as f:
                     publish(ROOT / 'ncm_pkg/node_modules' / package / rel, f.read())
-    for p in saved:
-        p.unlink(missing_ok=True)
+    return saved
 
 
 def verify_manifest():
@@ -131,7 +146,9 @@ def verify_manifest():
     manifest = ROOT / 'SHA256SUMS.txt'
     if not manifest.exists():
         return
-    for line in manifest.read_text('utf-8').splitlines():
+    lines = manifest.read_text('utf-8').splitlines()
+    check(lines, '压缩包文件清单为空，请重新完整解压。')
+    for line in lines:
         digest, sep, name = line.partition('  ')
         file = (ROOT / name).resolve()
         check(sep and file.is_relative_to(ROOT) and file.is_file()
@@ -141,6 +158,8 @@ def verify_manifest():
 def smoke():
     """Check installed packages and render prerequisites in a disposable profile."""
     verify_manifest()
+    check((RT / 'tools/Lib/site-packages/PySide6/plugins/platforms/qwindows.dll').is_file(),
+          '缺少 Qt 桌面组件，请运行 Start.cmd --setup 修复。')
     check(fingerprint(NODE) == NODE_SHA and fingerprint(CAPTURE) == CAP_SHA,
           '本地控制或采集模块完整性异常')
     here = ROOT / 'ncm_pkg'
@@ -154,7 +173,12 @@ def smoke():
         if entry['name'] != 'windows-capture':
             check(metadata.version(entry['name']) == entry['version'],
                   'Python 依赖版本不匹配 ' + entry['name'])
-    subprocess.run([NODE, '--check', 'server.js'], check=True, cwd=here)
+    for name in ('audio-processes.wsf', 'index.html', 'audio-bar.html'):
+        check((here / name).is_file(), '缺少本地服务文件 ' + name)
+    config = read(here / 'config.json')
+    check(isinstance(config, dict) and isinstance(config.get('exePath'), str), '本地服务配置格式错误')
+    for name in ('server.js', 'audio.js', 'audio-levels.js', 'mcp-server.mjs'):
+        subprocess.run([NODE, '--check', name], check=True, cwd=here)
     subprocess.run([NODE, '-e', "if(typeof require('loopback-capture').LoopbackCapture!=='function')process.exit(2)"],
                    check=True, cwd=here)
     subprocess.run(PY + ['-m', 'pip', '--isolated', '--disable-pip-version-check', 'check'], check=True)
@@ -195,15 +219,35 @@ def main():
     import msvcrt
     with (RT / 'installer.lock').open('a+b') as lock:
         lock.seek(0)
-        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            raise RuntimeError('另一个安装窗口可能正在运行，请等待其完成后再启动。') from exc
         if MARK.is_file() and subprocess.call(PY + [Path(__file__), '--check']) == 0:
             return
         MARK.unlink(missing_ok=True)
-        install()
+        saved = install()
         print('[4/4] 离屏自检，不启动音乐客户端', flush=True)
         subprocess.run(PY + [Path(__file__), '--check'], check=True)
         MARK.write_text('ok\n', encoding='ascii')
+        # Keep complete, verified downloads until *all* installation stages pass.
+        for path in saved:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                print('  下载缓存正在使用，已保留', path.name)
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit('已取消。再次运行 Start.cmd 可复用已校验的下载。')
+    except (FileNotFoundError, ImportError) as exc:
+        sys.exit(f'缺少运行组件。请完整解压并运行 Start.cmd --setup。详细信息 {exc}')
+    except PermissionError as exc:
+        sys.exit(f'文件被占用或没有写入权限。请先退出灵动岛并使用个人可写目录。详细信息 {exc}')
+    except subprocess.CalledProcessError as exc:
+        sys.exit(f'依赖安装或自检失败（返回码 {exc.returncode}），请检查上方提示并重试 Start.cmd --setup。')
+    except (OSError, RuntimeError, ValueError, tarfile.TarError, zipfile.BadZipFile) as exc:
+        sys.exit(f'未完成安装或自检。{exc}')

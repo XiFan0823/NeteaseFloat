@@ -9,8 +9,8 @@ from unittest.mock import patch
 home = tempfile.TemporaryDirectory()
 os.environ.update(NETEASEFLIGHT_HOME=home.name, QT_QPA_PLATFORM="offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QFontDatabase, QImage
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFontDatabase, QFontMetrics, QImage, QPainter
 from PySide6.QtWidgets import QApplication, QWidget
 from nf.config import CONFIG, Config
 from nf.ui.lyric_window import LyricWindow
@@ -30,9 +30,11 @@ class LyricModes(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
-        for face in (Path(__file__).resolve().parents[1]/"restore/fonts").glob("*.ttf"):
-            QFontDatabase.addApplicationFont(str(face))
-        CONFIG.set("window.font_family", "Resource Han Rounded CN", save=False)
+        fonts = Path(__file__).resolve().parents[1]/"nf/assets/fonts"
+        for face in ("Inter.ttf", "NotoSansSC.ttf"):
+            if QFontDatabase.addApplicationFont(str(fonts/face)) < 0:
+                raise RuntimeError(f"Missing bundled font: {face}")
+        CONFIG.set("window.font_family", "Noto Sans SC", save=False)
 
     def setUp(self):
         self.island = QWidget(None, Qt.FramelessWindowHint)
@@ -46,6 +48,38 @@ class LyricModes(unittest.TestCase):
         win = LyricWindow(self.island)
         self.addCleanup(win.close)
         return win
+
+    def test_gradient_keeps_overlapping_cjk_strokes(self):
+        # The variable bold face uses intersecting contours. A hole at each
+        # intersection can look like a scaling issue, even on a 2x raster.
+        text = "把晚霞折进信封"
+        CONFIG.set("lyric.scale", 1., save=False)
+        CONFIG.set("lyric.size", 26, save=False)
+        win = self.window()
+        win.resize(460, win._strip_h())
+        with patch.object(win, "devicePixelRatioF", return_value=2.):
+            colors = QColor("#907ada"), QColor("#e0dcff")
+            strip = win._strip_for(text, "", "_strip", colors=colors)
+            self.assertEqual(strip.devicePixelRatio(), 2.)
+            self.assertEqual(strip.width(), win.width()*2)
+            cached = strip.toImage().convertToFormat(QImage.Format_RGBA8888)
+            # Compare alpha coverage with Qt's normal text renderer, allowing
+            # a small difference for hinting and antialiasing at the edges.
+            normal = QImage(cached.size(), QImage.Format_RGBA8888)
+            normal.setDevicePixelRatio(2.)
+            normal.fill(Qt.transparent)
+            font = win._font(win.line_px())
+            metrics = QFontMetrics(font)
+            origin = QPointF((win.width()-metrics.horizontalAdvance(text))*.5,
+                             win._pad()[1]+metrics.ascent())
+            with QPainter(normal) as p:
+                p.setRenderHint(QPainter.TextAntialiasing, True)
+                p.setFont(font)
+                p.setPen(Qt.white)
+                p.drawText(origin, text)
+            expected = sum(bytes(normal.constBits())[3::4])
+            self.assertGreater(expected, 0)
+            self.assertAlmostEqual(sum(bytes(cached.constBits())[3::4])/expected, 1., delta=.04)
 
     def test_editor_and_timing(self):
         dialog = SettingsDialog()

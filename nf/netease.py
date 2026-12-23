@@ -195,19 +195,25 @@ def parse_lrc(lrc: str, *, drop_meta: bool = True) -> tuple[list[tuple[float, st
 
 # ------------------------------------------------------------------ 播放队列
 def _candidate_playlist_files(client_dir: str = "") -> list[Path]:
-    import os
     paths: list[Path] = []
 
     def add(base: Path) -> None:
-        f = base / "webdata" / "file"
-        if f.is_dir():
-            for name in ("playingList", "lastTimePlayingList"):
-                p = f / name
-                if p.is_file():
-                    paths.append(p)
+        if not base.is_absolute() or base.drive.startswith("\\\\"):
+            return
+        for name in ("playingList", "lastTimePlayingList"):
+            path = base / "webdata" / "file" / name
+            try:
+                if path not in paths and path.is_file():
+                    paths.append(path)
+            except (OSError, ValueError):
+                continue
 
     if client_dir:
-        add(Path(client_dir))
+        base = Path(os.path.expandvars(str(client_dir).strip().strip('"')))
+        if base.name.casefold() == "cloudmusic.exe":
+            base = base.parent
+        add(base)
+        add(base / "CloudMusic")
 
     local = os.environ.get("LOCALAPPDATA") or ""
     if local:
@@ -356,7 +362,8 @@ def resolve_from_playlist(name: str, artist: str) -> SongInfo | None:
 # ------------------------------------------------------------------ 搜索
 def search_song(name: str, artist: str, limit: int = 8) -> SongInfo | None:
     """用搜索接口解析曲目，回传模糊匹配到的最佳结果。"""
-    if not name:
+    if (not name or not _online_enabled()
+            or CONFIG.get("source.resolve_mode", "auto") in ("local", "playinglist")):
         return None
     query = f"{name} {artist}".strip() if artist else name
     try:
@@ -427,15 +434,13 @@ def search_song(name: str, artist: str, limit: int = 8) -> SongInfo | None:
 
 
 def resolve_song(name: str, artist: str) -> SongInfo | None:
-    """综合策略解析当前曲目。"""
+    """Resolve a missing track ID. Artwork and lyrics use the separate network switch."""
     mode = CONFIG.get("source.resolve_mode", "auto")
 
-    if mode in ("auto", "playinglist"):
+    if mode in ("auto", "local", "playinglist"):
         info = resolve_from_playlist(name, artist)
-        if info:
+        if info or mode != "auto":
             return info
-        if mode == "playinglist":
-            return None
 
     if mode in ("auto", "search") and _online_enabled():
         return search_song(name, artist)
@@ -444,6 +449,8 @@ def resolve_song(name: str, artist: str) -> SongInfo | None:
 
 # ------------------------------------------------------------------ 歌曲详情
 def fetch_song_detail(song_id: int) -> SongInfo | None:
+    if not _online_enabled():
+        return None
     try:
         r = requests.post(
             "https://music.163.com/api/v3/song/detail",

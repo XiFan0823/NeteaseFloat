@@ -1,27 +1,4 @@
-"""设置面板（从零重写版）。
-
-设计目标（用户要求，原话）：
-    "整个设置界面重做，不要再用之前的屎山代码了，每个功能每个地方都给我
-     全部测好了改好了再找我"
-
-结构：
-    ① 打开只有**一个首页**，上面是**组件格子**（每个功能一个格子）
-    ② 点格子 -> 该组件的设置页；左上角「返回」回首页
-    ③ 每张卡片带**真开关**（直接开/关该功能）
-    ④ **每个设置项只出现在一个地方**（不会再出现"灵动岛页里能找到经典卡片"）
-
-与旧版的根本区别 —— **数据驱动**：
-    旧版是"手写控件 + 手写 reload + 手写 collect"三处各写一遍，
-    加一个设置要改三个地方，漏一处就是"设置不生效"或"读不到值"。
-    新版每个设置只在 `Page.field(...)` 里声明**一次**：
-        Page.field("window.width", "宽度", "int", 170, 1020, unit="px")
-    读取、写回、联动显隐全部由框架统一处理，从结构上杜绝漏写。
-
-约定：
-      / `source.`）—— 不再有"控件名"和"配置键"两套命名的对应关系
-    · 分形态的文字/歌词用 `key="per_style:show_text"` 这种写法，
-      存取时按当前选中的形态展开（见 `_per_style_key`）
-"""
+"""Build and persist the editors declared in settings_pages without committing drafts."""
 from __future__ import annotations
 
 import logging
@@ -35,6 +12,7 @@ from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDialog,
                                QVBoxLayout, QWidget)
 
 from ..config import CONFIG
+from .settings_appearance import ChoiceBox, NumberBox, Switch
 from .styles import STYLES, set_style_text_cfg, style_text_cfg
 
 log = logging.getLogger(__name__)
@@ -48,7 +26,8 @@ def _tip(text: str) -> QLabel:
     """统一样式的说明文字（灰、小、可换行）。"""
     lab = QLabel(text)
     lab.setWordWrap(True)
-    lab.setStyleSheet("color: #8a8f98;")
+    lab.setObjectName("hint")
+    lab.setTextFormat(Qt.PlainText)
     return lab
 
 
@@ -62,6 +41,7 @@ def _scrolled(page: QWidget, parent: QWidget | None = None) -> QScrollArea:
     area.setWidgetResizable(True)
     area.setFrameShape(QScrollArea.NoFrame)
     area.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+    page.setObjectName("surface")
     area.setWidget(page)
     return area
 
@@ -221,7 +201,7 @@ class Page:
             return self._built_page
         page = QWidget()
         outer = QVBoxLayout(page)
-        outer.setContentsMargins(10, 8, 10, 8)
+        outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(10)
 
         # 表单外的散字段（没声明分组时）归到"设置"
@@ -239,23 +219,41 @@ class Page:
                 continue
             box = QGroupBox(name)
             form = QFormLayout(box)
-            form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            form.setContentsMargins(2, 5, 2, 2)
+            form.setHorizontalSpacing(18)
+            form.setVerticalSpacing(9)
+            form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+            form.setRowWrapPolicy(QFormLayout.WrapLongRows)
             if gtip:
                 form.addRow("", _tip(gtip))
             for f in members:
                 w = f.widget if f.widget is not None else self._make(f)
                 f.widget = w
-                lab = _tip(f.label)
+                lab = QLabel(f.label)
+                lab.setMinimumWidth(148)
+                editor = getattr(w, "_slide", getattr(w, "_edit", w))
+                lab.setBuddy(editor)
+                editor.setAccessibleName(f.label)
+                editor.setAccessibleDescription(f.tip)
+                w.setAccessibleName(f.label)
+                if f.kind in ("slider", "choice", "int", "float"):
+                    editor.setFocusPolicy(Qt.StrongFocus)
+                if f.kind in ("int", "float", "color"):
+                    w.setMaximumWidth(165)
+                if f.kind in ("text", "choice"):
+                    w.setMaximumWidth(330)
                 if f.tip:
-                    if getattr(f, "tip_row", False):
-                        # 关键项：说明单独一行
-                        form.addRow(lab, w)
-                        form.addRow("", _tip(f.tip))
-                        continue
-                    # 其余：悬停才显示（页面短一半）
                     lab.setToolTip(f.tip)
                     w.setToolTip(f.tip)
                 form.addRow(lab, w)
+                if f.tip and f.tip_row:
+                    form.addRow(_tip(f.tip))
+                if f.key == "lyric.transition":
+                    self.motion_hint = _tip("")
+                    self.motion_hint.setObjectName("motionHint")
+                    form.addRow(self.motion_hint)
+                    w.currentIndexChanged.connect(self._explain_motion)
             outer.addWidget(box)
 
         # 动作按钮（如"重置位置"）：放在所有分组之后
@@ -278,14 +276,34 @@ class Page:
         self._built_page = page
         return page
 
+    def _explain_motion(self, *_):
+        transition = next(f.widget for f in self.fields if f.key == "lyric.transition")
+        self.motion_hint.setText(
+            "下一句向上移动并放大，成为当前歌词。有译文时，原文和译文一起上移。"
+            if transition.currentData() == "continuous"
+            else "两行歌词一起向上淡出，新的一组同时淡入。"
+        )
+
     def _make(self, f: Field) -> QWidget:
         if f.kind == "bool":
-            w = QCheckBox()
+            w = Switch()
             w.toggled.connect(lambda _v, f=f: self._on_changed(f))
             return w
         if f.kind == "int":
-            sp = QSpinBox()
+            sp = NumberBox()
             sp.setRange(int(f.lo), int(f.hi))
+            if f.key == "lyric.anim_ms":
+                sp.setSingleStep(10)
+            elif f.key in ("window.no_text_width", "lyric.width"):
+                sp.setSpecialValueText("自动")
+            elif f.key == "source.cache_days":
+                sp.setSpecialValueText("不自动清理")
+            elif f.key == "window.blank_clock_fade_ms":
+                sp.setSpecialValueText("与收起动画同步")
+            elif f.key == "window.blank_width":
+                sp.setSpecialValueText("隐藏灵动岛")
+            elif f.key == "window.cover_flip_ms":
+                sp.setSpecialValueText("关闭翻转")
             if f.unit:
                 sp.setSuffix(" " + f.unit)
             sp.valueChanged.connect(lambda _v, f=f: self._on_changed(f))
@@ -300,7 +318,7 @@ class Page:
             sp.valueChanged.connect(lambda _v, f=f: self._on_changed(f))
             return sp
         if f.kind == "choice":
-            cb = QComboBox()
+            cb = ChoiceBox()
             for name, val in f.items:
                 cb.addItem(name, val)
             cb.currentIndexChanged.connect(lambda _i, f=f: self._on_changed(f))
@@ -314,6 +332,7 @@ class Page:
             h = QHBoxLayout(holder)
             h.setContentsMargins(0, 0, 0, 0)
             ed = QLineEdit()
+            ed.setPlaceholderText("留空时自动查找" if f.key == "source.client_dir" else "选择图片文件")
             ed.editingFinished.connect(lambda f=f: self._on_changed(f))
             btn = QPushButton("浏览…")
             btn.clicked.connect(lambda _c=False, f=f: self._pick_path(f))
@@ -323,6 +342,7 @@ class Page:
             return holder
         if f.kind == "text":
             ed = QLineEdit()
+            ed.setPlaceholderText("自动选择字体" if f.key == "window.font_family" else "留空停用")
             ed.editingFinished.connect(lambda f=f: self._on_changed(f))
             return ed
         if f.kind == "slider":
@@ -332,7 +352,10 @@ class Page:
             sl = QSlider(Qt.Horizontal)
             sl.setRange(int(f.lo), int(f.hi))
             lb = QLabel()
-            lb.setMinimumWidth(56)
+            sl.setMinimumHeight(30)
+            lb.setMinimumWidth(72)
+            lb.setObjectName("readout")
+            lb.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             sl.valueChanged.connect(lambda _v, f=f: self._on_changed(f))
             h.addWidget(sl, 1)
             h.addWidget(lb)
@@ -355,6 +378,8 @@ class Page:
             if f.getter is not None:
                 val = f.getter()
             self._apply(f, val)
+        if hasattr(self, "motion_hint"):
+            self._explain_motion()
         self._loaded_values = self.values()
         if 'window.scale' in self._loaded_values:
             self._scale_last = self._loaded_values['window.scale']
@@ -383,7 +408,7 @@ class Page:
             elif f.kind == "color":
                 c = str(val or "#000000")
                 w.setText(c)
-                w.setStyleSheet("background: %s; color: %s;" % (
+                w.setStyleSheet("QPushButton { background: %s; color: %s; }" % (
                     c, "#000" if _is_light(c) else "#fff"))
             elif f.kind == "path":
                 w._edit.setText(str(val or ""))          # type: ignore[attr-defined]

@@ -23,12 +23,16 @@ from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox,
 from ..config import CONFIG
 from . import motion, settings_pages as pages_mod
 from .settings_core import Page, _scrolled, _tip
+from .settings_appearance import Switch, apply_theme
+from PySide6.QtCore import QEvent, QTimer, QStringListModel
+from PySide6.QtGui import QGuiApplication, QShortcut
+from PySide6.QtWidgets import (QAbstractSpinBox, QComboBox, QCompleter,
+                               QLineEdit, QSlider, QSizePolicy)
 from .styles import STYLES, style_enabled, style_text_cfg
 
 log = logging.getLogger(__name__)
 
-# 首页每行几个格子
-COLS = 3
+
 
 
 class _PageFade(QWidget):
@@ -81,7 +85,17 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("NeteaseFloat 设置")
         self.setProperty('nf_above_components', True)
-        self.setMinimumSize(760, 460)
+        self.setObjectName("settings")
+        self.setMinimumSize(540, 340)
+        from .quick_panel import _load_panel_fonts
+        from PySide6.QtGui import QFont
+        _load_panel_fonts()
+        font = QFont(self.font())
+        font.setFamilies(["Inter", "Noto Sans SC", "Microsoft YaHei UI", "Segoe UI"])
+        self.setFont(font)
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        available = screen.availableGeometry()
+        self.resize(min(980, available.width() - 52), min(724, available.height() - 80))
         self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
         from PySide6.QtWidgets import QApplication
         QApplication.instance().installEventFilter(self)
@@ -133,85 +147,217 @@ class SettingsDialog(QDialog):
         except Exception as exc:
             log.debug("登记设置页失败: %r", exc)
 
-        # ---- 顶部固定条：返回 + 当前位置 ----
-        #
-        # **必须放在滚动区外面**。早先返回按钮在页面内容里，
-        # 用户往下滚就看不到它了（截图里正是这样）——
-        # 于是"返回键又去哪了"。这条横条**永远在最上面**、不随内容滚动。
-        self.bar = QWidget(self)
+
+        self.rail = QWidget()
+        self.rail.setObjectName("rail")
+        self.rail.setFixedWidth(176)
+        menu = QVBoxLayout(self.rail)
+        menu.setContentsMargins(12, 18, 12, 16)
+        menu.setSpacing(5)
+        brand = QLabel("  NeteaseFloat")
+        brand.setObjectName("brand")
+        menu.addWidget(brand)
+        menu.addSpacing(14)
+        self.nav = []
+        for i, label in enumerate(["设置首页"] + [p.title for p in self.pages]):
+            item = QPushButton(label)
+            item.setObjectName("nav")
+            item.setCheckable(True)
+            item.setAutoExclusive(True)
+            item.clicked.connect(lambda _checked, n=i: self.goto_page(n-1) if n else self.goto_home())
+            self.nav.append(item)
+            menu.addWidget(item)
+        menu.addStretch(1)
+
+        self.bar = QWidget()
         hb = QHBoxLayout(self.bar)
-        hb.setContentsMargins(8, 6, 8, 6)
-        self.btn_back = QPushButton("‹ 返回")
-        self.btn_back.setToolTip("回到组件列表")
+        hb.setContentsMargins(21, 0, 23, 0)
+        hb.setSpacing(12)
+        self.bar.setFixedHeight(66)
+        self.btn_back = QPushButton("‹  返回")
+        self.btn_back.setToolTip("返回设置首页")
         self.btn_back.clicked.connect(self._back)
         hb.addWidget(self.btn_back)
-        margins = hb.contentsMargins()
-        self.bar.setMinimumHeight(self.btn_back.sizeHint().height() + margins.top() + margins.bottom())
         self.lb_where = QLabel()
+        self.lb_where.setObjectName("heading")
         hb.addWidget(self.lb_where)
         hb.addStretch(1)
+        self._build_search()
+        hb.addWidget(self.search)
 
+        footer = QWidget()
+        footer.setObjectName("footer")
+        row = QHBoxLayout(footer)
+        row.setContentsMargins(20, 12, 20, 12)
+        self.feedback = _tip("")
+        self.feedback.setObjectName("feedback")
+        self.feedback.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        row.addWidget(self.feedback, 1)
+        self._flash_timer = QTimer(self)
+        self._flash_timer.setSingleShot(True)
+        self._flash_timer.timeout.connect(self._restore_feedback)
         buttons = QDialogButtonBox(
-            QDialogButtonBox.Ok | QDialogButtonBox.Cancel
-            | QDialogButtonBox.Apply, self)
+            QDialogButtonBox.Ok | QDialogButtonBox.Cancel | QDialogButtonBox.Apply, self)
+        for role, label in ((QDialogButtonBox.Ok, "确定"), (QDialogButtonBox.Cancel, "取消"),
+                            (QDialogButtonBox.Apply, "应用")):
+            buttons.button(role).setText(label)
+            buttons.button(role).setMinimumWidth(54)
+        buttons.button(QDialogButtonBox.Ok).setObjectName("primary")
         buttons.accepted.connect(self._on_ok)
         buttons.rejected.connect(self.reject)
         buttons.button(QDialogButtonBox.Apply).clicked.connect(self._on_apply)
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(6, 6, 6, 6)
-        root.addWidget(self.bar)
-        root.addWidget(self.stack)
-        root.addWidget(buttons)
-
+        row.addWidget(buttons)
+        for btn in self.findChildren(QPushButton):
+            btn.setAutoDefault(False)
+        content = QVBoxLayout()
+        content.setSpacing(0)
+        content.addWidget(self.bar)
+        content.addWidget(self.stack, 1)
+        content.addWidget(footer)
+        root = QHBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        root.addWidget(self.rail)
+        root.addLayout(content, 1)
+        self.motion_hint = next(p.motion_hint for p in self.pages if hasattr(p, "motion_hint"))
+        style = QGuiApplication.styleHints()
+        apply_theme(self, style.colorScheme() == Qt.ColorScheme.Dark)
+        style.colorSchemeChanged.connect(self._change_theme)
         self.reload()
         self.goto_home()
 
-    # ==================================================== 首页
-    def _build_home(self) -> QWidget:
+    def _change_theme(self, scheme):
+        apply_theme(self, scheme == Qt.ColorScheme.Dark)
+
+    def _build_home(self):
         page = QWidget()
         outer = QVBoxLayout(page)
-        outer.setContentsMargins(14, 12, 14, 12)
-        outer.setSpacing(6)
-        head = _tip("每个格子是一个功能组件。**点格子进入设置**；"
-                    "格子里的「启用」开关直接开/关这个功能。")
-        head.setWordWrap(True)
-        outer.addWidget(head)
-
-        grid = QGridLayout()
-        grid.setSpacing(10)
+        outer.setContentsMargins(21, 0, 20, 18)
+        outer.setSpacing(12)
+        outer.addWidget(_tip("选择分类查看详细设置。首页开关更改后立即生效。"))
+        self.grid = QGridLayout()
+        self.grid.setSpacing(10)
+        self._home_boxes = []
         for i, comp in enumerate(self.pages):
             box = QGroupBox(comp.title)
-            box.setMinimumHeight(104)
             v = QVBoxLayout(box)
-            v.setContentsMargins(10, 8, 10, 8)
+            v.setContentsMargins(0, 3, 0, 0)
+            v.setSpacing(8)
             desc = _tip(comp.desc)
-            desc.setWordWrap(True)
+            desc.setMinimumHeight(34)
+            desc.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             v.addWidget(desc)
             v.addStretch(1)
-            # 每张卡片一个**真开关**（键由页面**显式声明**，不靠猜）
-            sw = comp.switch_key
-            if sw is not None:
-                chk = QCheckBox("启用")
-                tip = ""
-                for f in comp.fields:
-                    if f.key == sw:
-                        tip = f.tip or f.label
-                        break
-                chk.setToolTip(tip or "直接开/关这个组件")
-                chk.toggled.connect(
-                    lambda on, k=sw: self._on_card_switch(k, on))
-                v.addWidget(chk)
+            row = QHBoxLayout()
+            if comp.switch_key:
+                sw = comp.switch_key
+                short = {"source.enabled":"联网获取", "window.blank_when_idle":"暂停收起",
+                         "behavior.own_hotkeys_enabled":"播放快捷键", "lyric.enabled":"显示歌词窗",
+                         "window.animations_off":"关闭所有动画"}[sw]
+                chk = Switch(short)
+                chk.setAccessibleName(self._switch_title(comp))
+                chk.setToolTip(self._switch_tip(comp))
+                chk.toggled.connect(lambda on, k=sw: self._on_card_switch(k, on))
+                row.addWidget(chk)
                 self._cards[sw] = chk
-            btn = QPushButton("进入设置 ›")
+            row.addStretch(1)
+            btn = QPushButton("设置  ›")
+            btn.setObjectName("link")
+            btn.setAccessibleName("设置" + comp.title)
             btn.clicked.connect(lambda _c=False, idx=i: self.goto_page(idx))
-            v.addWidget(btn)
-            box.mouseReleaseEvent = (
-                lambda _ev, idx=i: self.goto_page(idx))
-            grid.addWidget(box, i // COLS, i % COLS)
-        outer.addLayout(grid)
+            row.addWidget(btn)
+            v.addLayout(row)
+            self._home_boxes.append(box)
+            self.grid.addWidget(box, i // 2, i % 2, 1, 2 if i == len(self.pages)-1 else 1)
+        outer.addLayout(self.grid)
         outer.addStretch(1)
+        self._columns = 2
         return _scrolled(page, self)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if not hasattr(self, "rail"):
+            return
+        rail = self.width() >= 865 and self.height() >= 462
+        self.rail.setVisible(rail)
+        cols = 2 if self.width() - (176 if rail else 0) >= 680 else 1
+        if cols != self._columns:
+            self._columns = cols
+            for i, box in enumerate(self._home_boxes):
+                self.grid.removeWidget(box)
+                self.grid.addWidget(box, i // cols, i % cols, 1, cols if i == len(self.pages)-1 else 1)
+        self.search.setFixedWidth(238 if self.width() >= 720 else 166)
+
+    def _build_search(self):
+        self.search = QLineEdit()
+        self.search.setClearButtonEnabled(True)
+        self.search.setPlaceholderText("搜索设置    Ctrl+F")
+        self.search.setAccessibleName("搜索设置")
+        self._entries = {}
+        for i, p in enumerate(self.pages):
+            for f in p.fields:
+                if f.hidden and f.key != p.switch_key:
+                    continue
+                label = "  ›  ".join((p.title, f.group, f.label))
+                names = " ".join(str(k) for k, _ in f.items)
+                alias = {"lyric.transition": "切换动效 换行动画 歌词动画 连续上推",
+                         "lyric.anim_ms": "动画时长 换行动画 切换时长",
+                         "behavior.autostart": "开机自启 自动启动",
+                         "behavior.lyric_offset_ms": "歌词延后 歌词提前 不同步"}.get(f.key, "")
+                self._entries[label] = (i, f, (label + " " + names + " " + alias).casefold())
+        self.matches = QStringListModel(self)
+        self.completer = QCompleter(self.matches, self)
+        self.completer.setCompletionMode(QCompleter.UnfilteredPopupCompletion)
+        self.completer.setMaxVisibleItems(8)
+        self.completer.setWidget(self.search)
+        self.completer.popup().setObjectName("matches")
+        self.completer.popup().setMinimumWidth(388)
+        self.completer.activated[str].connect(self._jump)
+        self.search.textEdited.connect(self._suggest)
+        self.search.returnPressed.connect(self._submit_search)
+        self.find_shortcut = QShortcut("Ctrl+F", self)
+        self.find_shortcut.activated.connect(self._focus_search)
+
+    def _focus_search(self):
+        self.search.setFocus()
+        self.search.selectAll()
+
+    def _results(self, text):
+        query = text.casefold().split()
+        if not query:
+            return []
+        return [label for label, (_, _, words) in self._entries.items()
+                if all(word in words for word in query)]
+
+    def _suggest(self, text):
+        hits = self._results(text)
+        self.matches.setStringList(hits)
+        if hits:
+            self.completer.complete()
+        else:
+            self.completer.popup().hide()
+
+    def _submit_search(self):
+        hits = self._results(self.search.text())
+        if hits:
+            self._jump(hits[0])
+        elif self.search.text().strip():
+            self._flash_button("未找到相关设置，请换个关键词")
+            self.search.selectAll()
+
+    def _jump(self, label):
+        if label not in self._entries:
+            return
+        self.completer.popup().hide()
+        self.search.clear()
+        idx, f, _ = self._entries[label]
+        self.goto_page(idx)
+        w = f.widget or self._page_switches[f.key]
+        editor = getattr(w, "_slide", getattr(w, "_edit", w))
+        editor.setFocus(Qt.ShortcutFocusReason)
+        scroll = self.stack.currentWidget()
+        scroll.ensureWidgetVisible(w, 12, 80)
+        QTimer.singleShot(0, self, lambda: scroll.ensureWidgetVisible(w, 12, 80))
 
     def _on_card_switch(self, key: str, on: bool) -> None:
         """首页开关：立刻落配置（不必按"确定"），并让主程序重算窗口。
@@ -232,6 +378,7 @@ class SettingsDialog(QDialog):
         pages_mod._restat()
         # 两处控件（首页 + 详情页）同步，避免自相矛盾
         self._sync_switches()
+        self._flash_button("开关已保存并生效")
 
     def _expand_key(self, key: str) -> str:
         """把 `per_style:xxx` 展开成当前形态的真实键。"""
@@ -248,31 +395,20 @@ class SettingsDialog(QDialog):
         """
         holder = QWidget()
         v = QVBoxLayout(holder)
-        v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(8)
-
-        desc = _tip(page.desc)
-        desc.setWordWrap(True)
-        v.addWidget(desc)
-
-        # ---- 本组件自己的开关**就在这一页上** ----
-        #
-        # 用户反馈："你的歌词开关又加哪去了" —— 开关虽然在首页卡片上有，
-        # 但进了这一页反而看不到、也没有可点的地方。这里在页顶再放一个
-        # 同一个键的开关，两处**双向同步**（见 `_sync_switches`）。
+        v.setContentsMargins(21, 0, 20, 16)
+        v.setSpacing(10)
+        v.addWidget(_tip(page.desc))
         if page.switch_key:
-            chk = QCheckBox(self._switch_title(page))
+            chk = Switch(self._switch_title(page))
             chk.setToolTip(self._switch_tip(page))
-            chk.toggled.connect(
-                lambda on, k=page.switch_key: self._on_card_switch(k, on))
+            chk.toggled.connect(lambda on, k=page.switch_key: self._on_card_switch(k, on))
             v.addWidget(chk)
             self._page_switches[page.switch_key] = chk
 
-        # ---- 「窗内文字与歌词」页需要形态选择器 ----
         if page.per_style:
             box = QGroupBox("正在设置的形态")
             hb = QVBoxLayout(box)
-            hb.addWidget(_tip("卡片与灵动岛的文字、歌词是**分开设置**的。"
+            hb.addWidget(_tip("分别设置卡片和灵动岛的文字与歌词。"
                              "这里选一个形态，下面改动只作用于它。"))
             from PySide6.QtWidgets import QComboBox
             self.cmb_style = QComboBox()
@@ -361,21 +497,23 @@ class SettingsDialog(QDialog):
     def _back(self) -> None:
         self.goto_home()
 
-    def _update_bar(self, page) -> None:
-        """刷新顶部固定条：首页时藏起返回按钮，组件页时显示名字。"""
-        try:
-            home = page is None
-            self.btn_back.setVisible(not home)
-            if home:
-                self.lb_where.setText("<b>所有组件</b>　点格子进入设置")
-                self.setWindowTitle("NeteaseFloat 设置")
-            else:
-                self.lb_where.setText("<b>%s</b>" % page.title)
-                self.setWindowTitle("NeteaseFloat 设置 — %s" % page.title)
-        except Exception as exc:
-            log.debug("刷新顶部条失败: %r", exc)
+    def _update_bar(self, page):
+        self.btn_back.setVisible(page is not None)
+        self.lb_where.setText(page.title if page else "设置首页")
+        self.nav[self.stack.currentIndex()].setChecked(True)
+        self.setWindowTitle("NeteaseFloat 设置" + (" — " + page.title if page else ""))
+        self._flash_timer.stop()
+        self._restore_feedback()
 
-    # ==================================================== 读写
+    def _restore_feedback(self):
+        idx = self.stack.currentIndex()
+        if idx and self.pages[idx-1].switch_key:
+            self.feedback.setText("顶部开关立即生效，其他更改请点「应用」。")
+        elif idx:
+            self.feedback.setText("点击「应用」保存更改并留在此页。")
+        else:
+            self.feedback.setText("按 Ctrl+F 可搜索所有设置。")
+
     def reload(self) -> None:
         """按配置刷新所有页面。"""
         cmb = getattr(self, "cmb_style", None)
@@ -389,6 +527,19 @@ class SettingsDialog(QDialog):
 
     def eventFilter(self, obj, event):
         from PySide6.QtCore import QEvent, QTimer
+        if (event.type() == QEvent.KeyPress and obj is getattr(self, "search", None)
+                and event.key() in (Qt.Key_Return, Qt.Key_Enter)):
+            popup = self.completer.popup()
+            current = popup.currentIndex()
+            if popup.isVisible() and current.isValid():
+                self._jump(current.data())
+            else:
+                self._submit_search()
+            return True
+        if event.type() == QEvent.Wheel and isinstance(obj, (QAbstractSpinBox, QComboBox, QSlider)):
+            if self.isAncestorOf(obj) and not obj.hasFocus():
+                event.ignore()
+                return True
         if obj is getattr(self, 'stack', None) and event.type() == QEvent.Resize:
             self._page_fade.clear()
         if (self.isVisible() and not self._raise_pending
@@ -476,43 +627,13 @@ class SettingsDialog(QDialog):
             else:
                 self._flash_button("保存失败，请重试")
             return False
-        # **给一个看得见的反馈**。
-        #
-        # 用户反馈"按键没反应" —— 之前点 Apply 界面上什么都不变，
-        # 没法判断到底存没存。现在按钮文字会短暂变成"已保存 ✓"。
-        self._flash_button("已保存 ✓")
+        self._flash_button("更改已保存")
         self.applied.emit()
         return True
 
     def _flash_button(self, text: str) -> None:
-        """把 Apply 按钮的文字临时改成 `text`，1.2 秒后恢复。"""
-        try:
-            box = self.findChild(QDialogButtonBox)
-            btn = box.button(QDialogButtonBox.Apply) if box else None
-            if btn is None:
-                return
-            if getattr(self, "_flash_orig", None) is None:
-                self._flash_orig = btn.text()
-            btn.setText(text)
-            t = getattr(self, "_flash_timer", None)
-            if t is None:
-                from PySide6.QtCore import QTimer
-                t = QTimer(self)
-                t.setSingleShot(True)
-                t.timeout.connect(self._unflash_button)
-                self._flash_timer = t
-            t.start(1200)
-        except Exception as exc:
-            log.debug("保存反馈失败: %r", exc)
-
-    def _unflash_button(self) -> None:
-        try:
-            box = self.findChild(QDialogButtonBox)
-            btn = box.button(QDialogButtonBox.Apply) if box else None
-            if btn is not None and getattr(self, "_flash_orig", None):
-                btn.setText(self._flash_orig)
-        except Exception:
-            pass
+        self.feedback.setText(text)
+        self._flash_timer.start(5500 if "失败" in text else 2300)
 
     def _on_ok(self) -> None:
         if self._on_apply():

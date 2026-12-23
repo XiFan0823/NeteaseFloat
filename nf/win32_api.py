@@ -15,6 +15,8 @@ import ctypes
 import ctypes.wintypes as wt
 import logging
 import os
+from pathlib import Path
+import re
 import sys
 from dataclasses import dataclass
 from enum import Enum
@@ -672,57 +674,61 @@ def find_process_paths(name: str) -> list[str]:
     return out
 
 
-# 进程路径查询结果缓存。
-# 打开设置面板会问好几次"网易云装在哪"，每次都全盘扫一遍就慢得离谱。
-# 缓存 + 惰性求值：第一次慢一点，之后都是 0 开销。
-_path_cache: dict[str, list[str]] = {}
-
-
-def find_process_paths_cached(name: str) -> list[str]:
-    key = name.lower()
-    if key not in _path_cache:
-        _path_cache[key] = find_process_paths(name)
-    return _path_cache[key]
-
-
-def clear_path_cache() -> None:
-    """清除进程路径缓存（用户换了安装位置时可以调）。"""
-    _path_cache.clear()
+def _client_candidate(value, *, icon: bool = False) -> str | None:
+    """Accept a local install folder or executable, never a shell command."""
+    if not isinstance(value, (str, os.PathLike)):
+        return None
+    raw = str(value).strip()
+    if icon:
+        # DisplayIcon may end with a resource index. A comma inside the path is valid.
+        raw = re.sub(r",\s*[+-]?\d+$", "", raw).strip()
+    raw = os.path.expandvars(raw.strip('"'))
+    if not raw or '\x00' in raw or '"' in raw:
+        return None
+    path = Path(raw)
+    if not path.is_absolute() or path.drive.startswith("\\\\"):
+        return None
+    if icon:
+        path = path.parent
+    if path.name.casefold() == NETEASE_PROCESS:
+        candidates = (path,)
+    else:
+        candidates = (path / NETEASE_PROCESS, path / "CloudMusic" / NETEASE_PROCESS)
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return str(candidate)
+        except (OSError, ValueError):
+            continue
+    return None
 
 
 def find_netease_exe(*hints: str) -> str | None:
     """定位 cloudmusic.exe：先用手动配置，再查进程，最后查注册表。"""
-    import os
-    from pathlib import Path
+    for hint in hints:
+        if exe := _client_candidate(hint):
+            return exe
 
-    for hint in filter(None, hints):
-        p = Path(str(hint).strip().strip('"'))
-        cand = p / "cloudmusic.exe" if p.is_dir() else p
-        if cand.name.lower() == NETEASE_PROCESS and cand.is_file():
-            return str(cand)
-
-    # 从正在运行的进程取路径。
-    # 走进程内 API（微秒级），**不再用 subprocess 调 PowerShell** ——
-    # 后者光启动就要 1.5 秒，是"打开设置很慢"的根因。
+    # Called only on launch/recovery. Do not keep a stale or empty process list
+    # when a user installs, moves or starts the player after opening the overlay.
     try:
-        for p in find_process_paths_cached("cloudmusic.exe"):
-            if Path(p).is_file():
-                return p
-    except Exception:
+        for path in find_process_paths(NETEASE_PROCESS):
+            if exe := _client_candidate(path):
+                return exe
+    except OSError:
         pass
 
     # 注册表卸载信息
     try:
         import winreg
-        for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
             app_key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\cloudmusic.exe"
             for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
                 try:
                     with winreg.OpenKey(root, app_key, access=winreg.KEY_READ | view) as k:
                         registered = winreg.QueryValueEx(k, "")[0]
-                        p = Path(os.path.expandvars(str(registered)).strip().strip('"'))
-                        if p.name.lower() == NETEASE_PROCESS and p.is_file():
-                            return str(p)
+                        if exe := _client_candidate(registered):
+                            return exe
                 except OSError:
                     continue
             for sub in (r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
@@ -734,38 +740,45 @@ def find_netease_exe(*hints: str) -> str | None:
                                 name = winreg.EnumKey(k, i)
                                 with winreg.OpenKey(k, name) as sk:
                                     disp = winreg.QueryValueEx(sk, "DisplayName")[0]
-                                    if "网易云" in str(disp) or "CloudMusic" in str(disp):
+                                    label = "".join(str(disp).casefold().split())
+                                    if "网易云" in label or "cloudmusic" in label:
                                         for field in ("InstallLocation", "DisplayIcon"):
                                             try:
                                                 value = winreg.QueryValueEx(sk, field)[0]
                                             except OSError:
                                                 continue
-                                            p = Path(str(value).split(",")[0].strip().strip('"'))
-                                            directory = p if field == "InstallLocation" else p.parent
-                                            cand = directory / NETEASE_PROCESS
-                                            if cand.is_file():
-                                                return str(cand)
+                                            if exe := _client_candidate(value, icon=field == "DisplayIcon"):
+                                                return exe
                             except OSError:
                                 continue
                 except OSError:
                     continue
-    except Exception:
+    except (ImportError, OSError):
         pass
 
-    # 常见目录
-    guesses = [Path(os.environ[key]) / 'Netease' / 'CloudMusic'
-               for key in ('LOCALAPPDATA', 'ProgramFiles', 'ProgramFiles(x86)')
-               if os.environ.get(key)]
+    # Common per-user and machine-wide installs. Probe only known paths.
+    bases = [Path(os.environ[key]) for key in
+             ("LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432")
+             if os.environ.get(key)]
+    if local := os.getenv("LOCALAPPDATA"):
+        bases.append(Path(local) / "Programs")
+    for base in dict.fromkeys(bases):
+        for folder in (base / "NetEase" / "CloudMusic", base / "CloudMusic"):
+            if exe := _client_candidate(folder):
+                return exe
     # Only search fixed local volumes, never wake removable or network drives.
-    for drive in getattr(os, 'listdrives', lambda: [])():
-        if ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(drive)) == 3:
-            root = Path(drive)
-            guesses.extend([root / '网易云音乐' / 'CloudMusic', root / '网易云音乐',
-                            root / 'Program Files' / 'Netease' / 'CloudMusic'])
-    for gdir in guesses:
-        cand = Path(gdir) / "cloudmusic.exe"
-        if cand.is_file():
-            return str(cand)
+    try:
+        drives = getattr(os, "listdrives", lambda: [])()
+    except OSError:
+        return None
+    for drive in drives:
+        if kernel32.GetDriveTypeW(ctypes.c_wchar_p(drive)) != 3:
+            continue
+        root = Path(drive)
+        for folder in ("网易云音乐", "CloudMusic", "NetEase/CloudMusic",
+                       "Program Files/NetEase/CloudMusic", "Program Files (x86)/NetEase/CloudMusic"):
+            if exe := _client_candidate(root / folder):
+                return exe
     return None
 
 
@@ -957,11 +970,10 @@ def _startup_command() -> str:
     if getattr(sys, "frozen", False):
         return f'"{sys.executable}" --minimized'
     entry = _dev_entry_point()
-    return f'"{sys.executable}" "{entry}" --minimized'
+    return f'"{sys.executable}" -I -B -X utf8 "{entry}" --minimized'
 
 
 def _dev_entry_point() -> str:
-    from pathlib import Path
     return str(Path(__file__).resolve().parent.parent / "main.py")
 
 
@@ -980,14 +992,16 @@ def autostart_enabled() -> bool:
 def set_autostart(enabled: bool) -> bool:
     try:
         import winreg
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
-            if enabled:
+        if enabled:
+            # A fresh user profile may have no Run key yet.
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
                 winreg.SetValueEx(k, _RUN_VALUE, 0, winreg.REG_SZ, _startup_command())
-            else:
-                try:
+        else:
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
                     winreg.DeleteValue(k, _RUN_VALUE)
-                except FileNotFoundError:
-                    pass
+            except FileNotFoundError:
+                pass
         return True
     except Exception as exc:
         log.warning("设置开机自启失败: %r", exc)

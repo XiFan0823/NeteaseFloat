@@ -36,8 +36,9 @@ def port_open() -> bool:
 def _find_exe() -> str | None:
     from .config import CONFIG
 
+    # The directory edited in Settings takes precedence over old profile overrides.
     return win32_api.find_netease_exe(
-        CONFIG.get("behavior.ncm_exe", ""), CONFIG.get("source.client_dir", "")
+        CONFIG.get("source.client_dir", ""), CONFIG.get("behavior.ncm_exe", "")
     )
 
 
